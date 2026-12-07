@@ -272,6 +272,35 @@ def lab_call(base, method, path, body=None):
     return call(base, method, path, body, key=None, headers={"Authorization": f"Bearer {LAB_TOKEN}"})
 
 
+def test_the_same_ask_gets_the_same_quote(cloud, agent):
+    """D37: Crow's seller Worker forgets its inbox at each restart (Q15) and prices each request again. The same ask
+    gets the same quote while it is valid: no new row, so it does not count against QUOTES_PER_HOUR."""
+    wait_accepting(cloud)
+    order = encode_task("dobot_cr3a", "joint_waypoints", "same-ask-001", "5a" * 16,
+                        {"speed_factor": 30, "waypoints": [[5, -5, 10, 10, -10, 20]]}, issued_at_utc="2026-12-07T00:00:00Z")
+    scope = scope_of(order)
+    code, body = call(cloud, "POST", "/api/crow/quote", {"scope": scope})
+    assert code == 200, body
+    first = json.loads(body)
+    code, body = call(cloud, "POST", "/api/crow/quote", {"scope": scope})                 # asked again
+    assert code == 200, body
+    second = json.loads(body)
+    assert second["quoteId"] == first["quoteId"] and second["price"] == first["price"]
+    assert second["deliverWithinSec"] == first["deliverWithinSec"] and second["validForSec"] <= first["validForSec"]
+    code, body = call(cloud, "POST", "/api/crow/quote", {"buyer": "0xc", "scope": scope})  # another buyer: its own
+    assert code == 200 and json.loads(body)["quoteId"] != first["quoteId"]
+    other = scope_of(encode_task("dobot_cr3a", "joint_waypoints", "same-ask-002", "5b" * 16,
+                                 {"speed_factor": 30, "waypoints": [[5, -5, 10, 10, -10, 20]]},
+                                 issued_at_utc="2026-12-07T00:00:00Z"))
+    code, body = call(cloud, "POST", "/api/crow/quote", {"scope": other})                  # another order: its own
+    assert code == 200 and json.loads(body)["quoteId"] != first["quoteId"]
+    assert lab_call(cloud, "POST", "/api/lab/ops/pause", {})[0] == 200                     # paused: no quote, even again
+    try:
+        assert call(cloud, "POST", "/api/crow/quote", {"scope": scope})[0] == 503
+    finally:
+        lab_call(cloud, "POST", "/api/lab/ops/resume", {})
+
+
 def test_operator_pause_and_off_duty(cloud, agent):
     scope = scope_of(ORDER)
     assert lab_call(cloud, "POST", "/api/lab/ops/pause", {})[0] == 200

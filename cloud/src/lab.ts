@@ -26,6 +26,11 @@ const LAB_DOWN = new Set(['lab agent not connected', 'lab did not answer in time
 // buyer: Crow's Worker refuses with it (sellerReason) and, for a proposal from the request inbox, sends the buyer a
 // sealed decline with these words. Only words about the order go there, never the lab's state.
 const REASON_CHARS = 200;
+// D37: Crow's seller Worker forgets its inbox journal at each restart (Q15, problem 2) and prices every request still in the
+// inbox again, about every 50 s, answered ones included. The same ask (buyer, scope, options) gets the same quote while it
+// has REUSE_MIN_LEFT_MS of its validity left: no new row, so it does not count against QUOTES_PER_HOUR, and the lab is not
+// asked again. A quote priced from a proposal (D30) is never reused: a deal uses it up.
+const REUSE_MIN_LEFT_MS = 60_000;
 const reasonFor = (lead: string, details: unknown[]): string =>
   `${lead}: ${details.map(String).join('; ')}`.replace(/\s+/g, ' ').slice(0, REASON_CHARS);
 const MAX_EPISODE_BYTES = 1_000_000;
@@ -86,6 +91,13 @@ export class Lab extends DurableObject<Env> {
         try { this.sql.exec(`ALTER TABLE jobs ADD COLUMN ${c}`); } catch { /* already there */ }
       }
       this.kvSet('schema', '4');
+    }
+    if (this.kvGet('schema') === '4') {                     // the same ask answered with the same quote (D37)
+      for (const c of ['ask_sha256 TEXT', 'answer TEXT']) {
+        try { this.sql.exec(`ALTER TABLE quotes ADD COLUMN ${c}`); } catch { /* already there */ }
+      }
+      this.sql.exec('CREATE INDEX IF NOT EXISTS quotes_ask ON quotes (ask_sha256)');
+      this.kvSet('schema', '5');
     }
     // Files live here, not in R2: the Workers Free plan includes SQLite storage in Durable Objects.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS files (name TEXT, idx INTEGER, data BLOB, created_ms INTEGER,
@@ -331,11 +343,22 @@ export class Lab extends DurableObject<Env> {
     if (error) return json({ error, reason: reasonFor('The order cannot be read', [error]) }, 400);
     // The seller adapter does not pass the buyer to quote: the limit is global (the adapter has its own too).
     const buyer = typeof body.buyer === 'string' ? body.buyer.toLowerCase() : '';
-    const n = this.sql.exec('SELECT COUNT(*) AS n FROM quotes WHERE created_ms > ?', Date.now() - 3_600_000).one().n as number;
-    if (n >= Number(this.env.QUOTES_PER_HOUR)) return json({ error: 'too many quotes; try later' }, 429, { 'retry-after': '600' });
     const st = this.status();
     const busy = { 'retry-after': String(LAB_RETRY_AFTER_SEC) };
     if (!st.accepting) return json({ error: 'robot not available', reason: st.reason || 'robot not ready' }, 503, busy);
+    const askSha = await sha256Hex(JSON.stringify({ buyer, scope: body.scope, options: body.options ?? null }));
+    const again = this.sql.exec(`SELECT id, answer, expires_ms FROM quotes WHERE ask_sha256 = ? AND proposal_id IS NULL
+      AND answer IS NOT NULL AND expires_ms > ? ORDER BY created_ms DESC LIMIT 1`, askSha, Date.now() + REUSE_MIN_LEFT_MS).toArray()[0] as Json | undefined;
+    if (again) {                                            // asked again (D37): the same quote, not counted
+      if (this.inboxConfigured()) {
+        this.kvSet('inbox_watch_until', String(Date.now() + INBOX_WATCH_MS));
+        await this.armAlarm(Date.now() + INBOX_FIRST_MS);
+      }
+      const answer = JSON.parse(String(again.answer));
+      return json({ ...answer, validForSec: Math.floor((Number(again.expires_ms) - Date.now()) / 1000) });
+    }
+    const n = this.sql.exec('SELECT COUNT(*) AS n FROM quotes WHERE created_ms > ?', Date.now() - 3_600_000).one().n as number;
+    if (n >= Number(this.env.QUOTES_PER_HOUR)) return json({ error: 'too many quotes; try later' }, 429, { 'retry-after': '600' });
     if (st.queue >= Number(this.env.MAX_QUEUE)) return json({ error: 'queue full' }, 503, busy);
     const v = await this.askLab({ type: 'validate', order_text: body.scope.orderText });
     const errors: unknown[] = Array.isArray(v.errors) ? v.errors : [];
@@ -357,15 +380,16 @@ export class Lab extends DurableObject<Env> {
     const validForSec = Number(this.env.QUOTE_VALID_SEC);
     const id = `q-${crypto.randomUUID()}`;
     const now = Date.now();
-    this.sql.exec(`INSERT INTO quotes (id, buyer, scope, price, deliver_within_sec, created_ms, expires_ms, proposal_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id, buyer, JSON.stringify(body.scope), asked.price, deliverWithinSec, now,
-      now + validForSec * 1000, proposalId);
+    const answer = { price: { token: pricing.token, amount: asked.price }, quoteId: id, deliverWithinSec, validForSec,
+                     estimate: v.estimate };
+    this.sql.exec(`INSERT INTO quotes (id, buyer, scope, price, deliver_within_sec, created_ms, expires_ms, proposal_id,
+      ask_sha256, answer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, buyer, JSON.stringify(body.scope), asked.price,
+      deliverWithinSec, now, now + validForSec * 1000, proposalId, askSha, JSON.stringify(answer));
     if (this.inboxConfigured()) {                           // a proposal in Crow's inbox may now wait for approval (D35)
       this.kvSet('inbox_watch_until', String(now + INBOX_WATCH_MS));
       await this.armAlarm(now + INBOX_FIRST_MS);
     }
-    return json({ price: { token: pricing.token, amount: asked.price }, quoteId: id, deliverWithinSec, validForSec,
-                  estimate: v.estimate });
+    return json(answer);
   }
 
   private ourDeliverSec(pricing: Pricing): number {
